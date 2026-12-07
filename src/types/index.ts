@@ -13,6 +13,7 @@ export interface Trade {
   id: string;
   user_id: string;
   ticker: string;
+  asset_class?: MarketType | string;
   market_type?: MarketType | string;
   entry_price: number;
   exit_price?: number;
@@ -20,6 +21,7 @@ export interface Trade {
   trade_date: string;
   position_size: number;
   direction: TradeDirection;
+  outcome?: TradeStatus;
   status: TradeStatus;
   pnl: number;
   fees?: number;
@@ -29,15 +31,81 @@ export interface Trade {
   image_urls?: string[];
   ai_analysis?: string;
   tags?: string[];
+  external_id?: string;
   created_at: string;
 }
 
 export type TradeData = Trade;
 
+export interface StandardTradeRecord {
+  user_id: string;
+  ticker: string;
+  asset_class?: string;
+  market_type: string;
+  direction: 'long' | 'short';
+  entry_price: number;
+  exit_price: number;
+  position_size: number;
+  pnl: number;
+  fees: number;
+  trade_date: string;
+  outcome?: 'win' | 'loss' | 'breakeven';
+  status: 'win' | 'loss' | 'breakeven';
+  notes: string;
+  tags: string[];
+  external_id: string;
+  created_at?: string;
+}
+
+export interface BrokerAccount {
+  accountId: string;
+  login: string;
+  server: string;
+  platform: string;
+  balance: number;
+  equity: number;
+  startingBalance?: number;
+  margin: number;
+  freeMargin: number;
+  leverage: number;
+  currency: string;
+  name: string;
+  isSimulated: boolean;
+  connectedAt: string;
+  latencyMs: number;
+  webhookKey?: string;
+  engine: string;
+}
+
+export interface AnalyticsSummary {
+  netPnl: number;
+  winRate: number;
+  rr: number;
+  totalTrades: number;
+  winCount: number;
+  lossCount: number;
+  grossProfit: number;
+  grossLoss: number;
+  avgWin: number;
+  avgLoss: number;
+  profitFactor: number;
+  expectancy: number;
+}
+
+export interface ApiResponse<T = unknown> {
+  success: boolean;
+  data?: T;
+  error?: string;
+}
+
 export interface UserProfile {
   id: string;
   email: string;
   username?: string;
+  role?: string | null;
+  status?: string | null;
+  plan?: string | null;
+  is_admin?: boolean;
 }
 
 export interface TradeAnalysis {

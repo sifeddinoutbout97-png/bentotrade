@@ -18,10 +18,11 @@ import {
   FileCheck
 } from 'lucide-react';
 import { cn } from '@/lib/utils';
-import { 
-  BrokerFormat, 
-  SUPPORTED_BROKERS, 
-  generateSampleTradovateCSV 
+import { toast } from 'sonner';
+import {
+  BrokerFormat,
+  SUPPORTED_BROKERS,
+  generateSampleTradovateCSV
 } from '@/lib/quant-engine/broker-parser';
 
 interface BrokerSyncDropzoneProps {
@@ -41,7 +42,6 @@ export const BrokerSyncDropzone: React.FC<BrokerSyncDropzoneProps> = ({
   isProcessing,
   statusMessage,
   loadedFileName,
-  onReset
 }) => {
   const [isDragging, setIsDragging] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -79,8 +79,24 @@ export const BrokerSyncDropzone: React.FC<BrokerSyncDropzoneProps> = ({
   };
 
   const processFile = (file: File) => {
-    if (!file.name.toLowerCase().endsWith('.csv') && file.type !== 'text/csv') {
-      alert('Please upload a valid .csv execution export file.');
+    const lowerName = file.name.toLowerCase();
+    const isValidExtension =
+      lowerName.endsWith('.csv') ||
+      lowerName.endsWith('.tsv') ||
+      lowerName.endsWith('.html') ||
+      lowerName.endsWith('.htm');
+    const isValidMime =
+      file.type === 'text/csv' ||
+      file.type === 'text/html' ||
+      file.type === 'text/tab-separated-values';
+
+    if (!isValidExtension && !isValidMime) {
+      toast.error('Please upload a valid .csv, .tsv, .html, or .htm broker statement.');
+      return;
+    }
+
+    if (file.size > 15 * 1024 * 1024) {
+      toast.error('Statement file exceeds 15 MB safety limit.');
       return;
     }
 
@@ -90,6 +106,9 @@ export const BrokerSyncDropzone: React.FC<BrokerSyncDropzoneProps> = ({
       if (content) {
         onFileLoaded(content, file.name);
       }
+    };
+    reader.onerror = () => {
+      toast.error('Failed to read uploaded file.');
     };
     reader.readAsText(file);
   };
@@ -110,6 +129,7 @@ export const BrokerSyncDropzone: React.FC<BrokerSyncDropzoneProps> = ({
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
+    URL.revokeObjectURL(url);
   };
 
   return (
@@ -161,7 +181,7 @@ export const BrokerSyncDropzone: React.FC<BrokerSyncDropzoneProps> = ({
         <input
           ref={fileInputRef}
           type="file"
-          accept=".csv,text/csv"
+          accept=".csv,.tsv,.html,.htm,text/csv,text/html"
           onChange={handleFileChange}
           className="hidden"
         />

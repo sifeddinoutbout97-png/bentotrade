@@ -24,6 +24,7 @@ import { AIPerformanceEngine } from '@/components/AIPerformanceEngine';
 import { DynamicAIDirective } from '@/components/dashboard/DynamicAIDirective';
 import { LiveTape } from '@/components/dashboard/LiveTape';
 import { QuickExecutionPad } from '@/components/dashboard/QuickExecutionPad';
+import { ErrorBoundary } from '@/components/ErrorBoundary';
 
 // Sleek dark-themed tooltip for Equity Performance
 const CustomTooltip = ({ active, payload }: any) => {
@@ -227,13 +228,14 @@ export const Dashboard = () => {
           </div>
 
           {/* Chart Container strictly wrapped with defined height (Rule 4) */}
-          <div className="h-[320px] sm:h-[360px] min-h-[320px] w-full mt-auto relative">
-            {chartData.length === 0 ? (
-              <div className="h-full flex flex-col items-center justify-center text-center p-4 border border-dashed border-white/[0.03] rounded-xl space-y-1">
-                <p className="text-xs font-mono text-zinc-600">Awaiting closed trades to plot equity curve</p>
-              </div>
-            ) : (
-              <ResponsiveContainer width="100%" height="100%">
+          <ErrorBoundary title="Equity Chart Recovery">
+            <div className="h-[320px] sm:h-[360px] min-h-[320px] w-full mt-auto relative">
+              {chartData.length === 0 ? (
+                <div className="h-full flex flex-col items-center justify-center text-center p-4 border border-dashed border-white/[0.03] rounded-xl space-y-1">
+                  <p className="text-xs font-mono text-zinc-600">Awaiting closed trades to plot equity curve</p>
+                </div>
+              ) : (
+                <ResponsiveContainer width="100%" height="100%" minWidth={100} minHeight={300}>
                 <AreaChart data={chartData} margin={{ top: 12, right: 12, left: -15, bottom: 0 }}>
                   <defs>
                     <linearGradient id="equityGradient" x1="0" y1="0" x2="0" y2="1">
@@ -274,8 +276,9 @@ export const Dashboard = () => {
                   />
                 </AreaChart>
               </ResponsiveContainer>
-            )}
-          </div>
+              )}
+            </div>
+          </ErrorBoundary>
         </div>
 
         {/* FLANKING COMPACT KPI CARDS (Spans 4 columns on desktop) */}
@@ -309,7 +312,7 @@ export const Dashboard = () => {
               {/* Minimalist Sparkline: no axes, no grids, no tooltips */}
               {pnlSparklineData.length > 1 && (
                 <div className="h-10 w-28 sm:w-32 shrink-0 relative">
-                  <ResponsiveContainer width="100%" height="100%">
+                  <ResponsiveContainer width="100%" height="100%" minWidth={80} minHeight={36}>
                     <AreaChart data={pnlSparklineData} margin={{ top: 2, right: 2, left: 2, bottom: 2 }}>
                       <defs>
                         <linearGradient id="pnlSparklineGrad" x1="0" y1="0" x2="0" y2="1">
@@ -353,7 +356,7 @@ export const Dashboard = () => {
               {/* Minimalist Sparkline: monochrome grayscale line */}
               {winRateSparklineData.length > 1 && (
                 <div className="h-10 w-28 sm:w-32 shrink-0 relative">
-                  <ResponsiveContainer width="100%" height="100%">
+                  <ResponsiveContainer width="100%" height="100%" minWidth={80} minHeight={36}>
                     <AreaChart data={winRateSparklineData} margin={{ top: 2, right: 2, left: 2, bottom: 2 }}>
                       <defs>
                         <linearGradient id="wrSparklineGrad" x1="0" y1="0" x2="0" y2="1">

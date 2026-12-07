@@ -20,6 +20,7 @@ import { BroadcastCenter } from '@/components/BroadcastCenter';
 import { AuditReportModal, type AuditReport, type AuditIssue } from '@/components/AuditReportModal';
 import { UserManagementModal, type ManagedUser } from '@/components/UserManagementModal';
 import { cn } from '@/lib/utils';
+import { sanitizeCsvCell } from '@/lib/validators';
 import { useAuth } from '@/lib/auth';
 import { Card, CardHeader, CardTitle, CardContent } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
@@ -410,14 +411,14 @@ export const AdminDashboard = () => {
 
     const headers = ["ID", "Name", "Role", "Joined Date"];
     const rows = users.map(user => [
-      user.id,
-      user.full_name || user.display_name || 'Anonymous',
-      user.role || 'User',
-      new Date(user.created_at).toLocaleDateString()
+      sanitizeCsvCell(user.id),
+      sanitizeCsvCell(user.full_name || user.display_name || 'Anonymous'),
+      sanitizeCsvCell(user.role || 'User'),
+      sanitizeCsvCell(new Date(user.created_at).toLocaleDateString())
     ]);
 
     const csvContent = [
-      headers.join(","),
+      headers.map(sanitizeCsvCell).join(","),
       ...rows.map(e => e.join(","))
     ].join("\n");
 
@@ -430,7 +431,8 @@ export const AdminDashboard = () => {
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
-    
+    URL.revokeObjectURL(url);
+
     toast.success("User list exported successfully.");
   };
 

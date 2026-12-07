@@ -9,6 +9,7 @@ import { useTrades } from '@/context/TradeContext';
 import { QuantMetricsGrid } from '@/components/QuantMetricsGrid';
 import { InstitutionalTelemetry } from '@/components/InstitutionalTelemetry';
 import { useSubscription } from '@/hooks/useSubscription';
+import { ErrorBoundary } from '@/components/ErrorBoundary';
 
 export const Analytics = () => {
   const { subState } = useSubscription();
@@ -38,14 +39,16 @@ export const Analytics = () => {
 
   return (
     <div className="w-full max-w-[1600px] mx-auto text-zinc-100 animate-in fade-in duration-500 space-y-6 pb-20">
-      {/* Bento Quant Metrics Suite */}
-      <QuantMetricsGrid trades={trades} />
+      <ErrorBoundary title="Quantitative Metrics Recovery">
+        <QuantMetricsGrid trades={trades} />
+      </ErrorBoundary>
 
-      {/* Institutional Quant Telemetry Suite */}
-      <InstitutionalTelemetry 
-        trades={trades} 
-        isPremium={subState.currentTier === 'ultra'} 
-      />
+      <ErrorBoundary title="Institutional Telemetry Recovery">
+        <InstitutionalTelemetry 
+          trades={trades} 
+          isPremium={subState.currentTier === 'ultra'} 
+        />
+      </ErrorBoundary>
     </div>
   );
 };

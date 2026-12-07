@@ -1,232 +1,22 @@
 /**
- * BentoTrade V6 - Serverless Broker Blotter Synchronization
+ * BentoTrade V6 - Direct Prop Firm & MT5 Ledger Ingestion Gateway
  * Endpoint: /api/broker/sync
- * Self-contained file with zero relative imports to prevent Vercel ERR_MODULE_NOT_FOUND.
+ * Self-contained ESM handler with Bearer JWT auth, deduplicated SHA-256 trade upsert,
+ * input validation, origin allowlist CORS, and sliding-window rate limiting.
  */
 
 import { createClient, SupabaseClient } from '@supabase/supabase-js';
+import crypto from 'node:crypto';
 
-const METAAPI_TOKEN = (process.env.METAAPI_TOKEN || process.env.VITE_METAAPI_TOKEN || '').trim();
-const SUPABASE_URL = (
-  process.env.SUPABASE_URL || 
-  process.env.NEXT_PUBLIC_SUPABASE_URL || 
-  process.env.VITE_SUPABASE_URL || 
-  'https://yaqigszrmgorhxmvdvif.supabase.co'
-).trim();
-
-const SUPABASE_KEY = (
-  process.env.SUPABASE_SERVICE_ROLE_KEY || 
-  process.env.SUPABASE_ANON_KEY || 
-  process.env.VITE_SUPABASE_ANON_KEY || 
-  'sb_publishable_yBPJdgdVo6dXBbIz4dZTrA_8JgBJPg5'
-).trim();
-
-const supabaseAdmin: SupabaseClient = createClient(SUPABASE_URL, SUPABASE_KEY, {
-  auth: { persistSession: false, autoRefreshToken: false },
-});
-
-const provisioningBaseUrl = 'https://mt-provisioning-api-v1.agiliumtrade.agiliumtrade.ai';
-const STANDARD_REGIONS = ['new-york', 'london', 'vint-hill', 'singapore', 'frankfurt'];
-
-function normalizeServerName(server: string): string {
-  if (!server) return 'FundedNext-Server 3';
-  const trimmed = server.trim();
-  const match = trimmed.match(/^FundedNext-Server\s*(\d+)$/i);
-  if (match) {
-    return `FundedNext-Server ${match[1]}`;
-  }
-  return trimmed;
-}
-
-async function safeFetch(url: string, options: any, stepName: string) {
-  try {
-    const res = await fetch(url, options);
-    return res;
-  } catch (err: any) {
-    const causeMsg = err.cause?.message || err.cause?.code || JSON.stringify(err.cause) || err.message;
-    throw new Error(`[${stepName}] fetch failed for URL "${url}": ${err.message} | cause: ${causeMsg}`);
-  }
-}
-
-async function getOrCreateAndDeployAccount(login: string, server: string, platform: string, password: string | undefined, token: string) {
-  const headers = {
-    'auth-token': token,
-    'Content-Type': 'application/json',
-  };
-
-  const loginStr = String(login);
-  const normalizedServer = normalizeServerName(server);
-
-  const accountsRes = await safeFetch(`${provisioningBaseUrl}/users/current/accounts`, { headers }, 'MetaApi-FetchAccounts');
-  if (!accountsRes.ok) {
-    const errText = await accountsRes.text();
-    throw new Error(`Failed to fetch MetaApi accounts (${accountsRes.status}): ${errText}`);
-  }
-
-  const accountsData = await accountsRes.json();
-  const accountList = Array.isArray(accountsData) ? accountsData : (accountsData.items || []);
-
-  const matchingAccounts = accountList.filter((a: any) => String(a.login) === loginStr);
-  let account = matchingAccounts.find(
-    (a: any) => a.server && a.server.toLowerCase() === normalizedServer.toLowerCase() && a.state === 'DEPLOYED' && a.connectionStatus === 'CONNECTED'
-  ) || matchingAccounts.find(
-    (a: any) => a.server && a.server.toLowerCase() === normalizedServer.toLowerCase()
-  ) || matchingAccounts.find(
-    (a: any) => a.state === 'DEPLOYED' && a.connectionStatus === 'CONNECTED'
-  ) || matchingAccounts[0];
-
-  let metaApiAccountId = account?._id || account?.id;
-
-  if (!account || !metaApiAccountId) {
-    if (!password || !password.trim()) {
-      throw new Error(`MetaApi account for login ${loginStr} on ${normalizedServer} not found. Please click "Disconnect Uplink" and enter your MT5 Investor/Master password so MetaApi can authenticate.`);
-    }
-
-    console.log(`[MetaApi] Account ${loginStr} on ${normalizedServer} not found. Creating cloud account...`);
-    let createPayload: any = {
-      name: `BentoTrade-${loginStr}`,
-      type: 'cloud',
-      login: loginStr,
-      password: password,
-      server: normalizedServer,
-      platform: platform === 'mt4' ? 'mt4' : 'mt5',
-      magic: 1000,
-    };
-
-    let createHeaders = {
-      ...headers,
-      'transaction-id': crypto.randomUUID().replace(/-/g, ''),
-    };
-
-    let createRes = await safeFetch(`${provisioningBaseUrl}/users/current/accounts`, {
-      method: 'POST',
-      headers: createHeaders,
-      body: JSON.stringify(createPayload),
-    }, 'MetaApi-CreateAccount');
-
-    if (!createRes.ok) {
-      const errText = await createRes.text();
-      let errData: any = {};
-      try { errData = JSON.parse(errText); } catch {}
-
-      if (createRes.status === 400 && errData?.code === 'E_SRV_NOT_FOUND' && errData?.details?.serversByBrokers) {
-        const suggestedServers = errData.details.serversByBrokers;
-        const bestMatch = suggestedServers.find((s: string) => s.toLowerCase().includes(normalizedServer.toLowerCase().replace(/\s+/g, ''))) || suggestedServers[0];
-        if (bestMatch) {
-          console.log(`[MetaApi] Retrying account creation with suggested server: "${bestMatch}"`);
-          createPayload.server = bestMatch;
-          createHeaders['transaction-id'] = crypto.randomUUID().replace(/-/g, '');
-          createRes = await safeFetch(`${provisioningBaseUrl}/users/current/accounts`, {
-            method: 'POST',
-            headers: createHeaders,
-            body: JSON.stringify(createPayload),
-          }, 'MetaApi-CreateAccountRetry');
-        }
-      }
-
-      if (!createRes.ok) {
-        const finalErrText = await createRes.text();
-        throw new Error(`Failed to create MetaApi account for login ${loginStr} on server ${normalizedServer} (${createRes.status}): ${finalErrText}`);
-      }
-    }
-
-    const createdData = await createRes.json();
-    metaApiAccountId = createdData._id || createdData.id;
-  } else if (password && password.trim().length > 0) {
-    console.log(`[MetaApi] Updating account ${metaApiAccountId} password/server on MetaApi...`);
-    await safeFetch(`${provisioningBaseUrl}/users/current/accounts/${metaApiAccountId}`, {
-      method: 'PUT',
-      headers,
-      body: JSON.stringify({
-        password: password,
-        server: normalizedServer,
-        name: account.name || `BentoTrade ${loginStr}`,
-      }),
-    }, 'MetaApi-UpdateAccount').catch(() => {});
-  }
-
-  let fullAccount: any = null;
-  for (let attempt = 1; attempt <= 6; attempt++) {
-    const detailRes = await safeFetch(`${provisioningBaseUrl}/users/current/accounts/${metaApiAccountId}`, { headers }, `MetaApi-GetAccountDetail-${attempt}`);
-    if (detailRes.ok) {
-      fullAccount = await detailRes.json();
-      if (fullAccount.state !== 'DEPLOYED') {
-        await safeFetch(`${provisioningBaseUrl}/users/current/accounts/${metaApiAccountId}/deploy`, { method: 'POST', headers }, 'MetaApi-Deploy').catch(() => {});
-      }
-      if (fullAccount.connectionStatus === 'CONNECTED') {
-        break;
-      }
-    }
-    if (attempt < 6) {
-      await new Promise(r => setTimeout(r, 2000));
-    }
-  }
-
-  if (!fullAccount) {
-    const detailRes = await safeFetch(`${provisioningBaseUrl}/users/current/accounts/${metaApiAccountId}`, { headers }, 'MetaApi-GetAccountDetail-Final');
-    if (detailRes.ok) {
-      fullAccount = await detailRes.json();
-    } else {
-      throw new Error(`Failed to fetch full account metadata for account ID ${metaApiAccountId}`);
-    }
-  }
-
-  const region = fullAccount.region || 'new-york';
-  return { metaApiAccountId, region, fullAccount };
-}
-
-async function fetchAccountInformation(metaApiAccountId: string, primaryRegion: string, fullAccount: any, headers: any) {
-  const primaryBaseUrl = `https://mt-client-api-v1.${primaryRegion}.agiliumtrade.ai`;
-  let lastStatus = 0;
-  let lastErrText = '';
-
-  for (let attempt = 1; attempt <= 3; attempt++) {
-    try {
-      const url = `${primaryBaseUrl}/users/current/accounts/${metaApiAccountId}/account-information`;
-      const res = await safeFetch(url, { headers }, `MetaApi-AccountInfo-${primaryRegion}-attempt${attempt}`);
-      if (res.ok) {
-        return await res.json();
-      }
-      lastStatus = res.status;
-      lastErrText = await res.text();
-
-      // Check if it's a regional 404 that specifically mentions matching account region
-      if (res.status === 404 && lastErrText.includes('matches your account region')) {
-        const fallbackRegions = STANDARD_REGIONS.filter(r => r !== primaryRegion);
-        for (const fallbackReg of fallbackRegions) {
-          try {
-            const fallbackUrl = `https://mt-client-api-v1.${fallbackReg}.agiliumtrade.ai/users/current/accounts/${metaApiAccountId}/account-information`;
-            const fbRes = await fetch(fallbackUrl, { headers });
-            if (fbRes.ok) {
-              return await fbRes.json();
-            }
-          } catch {
-            // Ignore DNS/network errors on fallback region
-          }
-        }
-      }
-
-      if ([400, 504].includes(res.status) || lastErrText.includes('E_NOT_SYNCHRONIZED')) {
-        if (attempt < 3) {
-          await new Promise(r => setTimeout(r, 2000));
-          continue;
-        }
-      }
-    } catch (err: any) {
-      lastErrText = err?.message || String(err);
-      if (attempt < 3) {
-        await new Promise(r => setTimeout(r, 2000));
-        continue;
-      }
-    }
-  }
-
-  throw new Error(`Account ${fullAccount.login || 'Unknown'} (ID: ${metaApiAccountId}, region: ${primaryRegion}) state=${fullAccount.state}, connectionStatus=${fullAccount.connectionStatus}. Details (${lastStatus}): ${lastErrText}`);
-}
+const RATE_LIMIT_WINDOW_MS = 60_000;
+const RATE_LIMIT_MAX_REQUESTS = 30;
+const MAX_TRADES_PER_SYNC = 500;
+const rateLimitStore = new Map<string, number[]>();
 
 export interface StandardTradeRecord {
   user_id: string;
   ticker: string;
+  asset_class: string;
   market_type: string;
   direction: 'long' | 'short';
   entry_price: number;
@@ -235,149 +25,459 @@ export interface StandardTradeRecord {
   pnl: number;
   fees: number;
   trade_date: string;
+  outcome: 'win' | 'loss' | 'breakeven';
   status: 'win' | 'loss' | 'breakeven';
   notes: string;
   tags: string[];
+  external_id: string;
   created_at?: string;
+}
+
+function getAllowedOrigins(): string[] {
+  const configured = (process.env.ALLOWED_ORIGINS || '')
+    .split(',')
+    .map((o) => o.trim())
+    .filter(Boolean);
+
+  const defaults = [
+    'http://localhost:3000',
+    'http://127.0.0.1:3000',
+    'http://localhost:5173',
+    'http://127.0.0.1:5173',
+  ];
+
+  if (process.env.APP_URL) defaults.push(process.env.APP_URL.trim());
+  if (process.env.VERCEL_URL) defaults.push(`https://${process.env.VERCEL_URL.trim()}`);
+
+  return Array.from(new Set([...configured, ...defaults]));
+}
+
+function applySecurityHeaders(req: any, res: any): void {
+  const origin = req.headers?.origin;
+  const allowedOrigins = getAllowedOrigins();
+
+  if (origin && allowedOrigins.includes(origin)) {
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Vary', 'Origin');
+  }
+
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Cache-Control', 'no-store');
+}
+
+function checkRateLimit(key: string, res: any): boolean {
+  const now = Date.now();
+  const timestamps = (rateLimitStore.get(key) || []).filter((ts) => now - ts < RATE_LIMIT_WINDOW_MS);
+  const remaining = Math.max(0, RATE_LIMIT_MAX_REQUESTS - timestamps.length - 1);
+
+  res.setHeader('X-RateLimit-Limit', String(RATE_LIMIT_MAX_REQUESTS));
+  res.setHeader('X-RateLimit-Remaining', String(remaining));
+  res.setHeader('X-RateLimit-Reset', String(Math.ceil((now + RATE_LIMIT_WINDOW_MS) / 1000)));
+
+  if (timestamps.length >= RATE_LIMIT_MAX_REQUESTS) {
+    rateLimitStore.set(key, timestamps);
+    return false;
+  }
+
+  timestamps.push(now);
+  rateLimitStore.set(key, timestamps);
+  return true;
+}
+
+function sanitizeInputText(input: unknown, maxLength = 300): string {
+  if (input === null || input === undefined) return '';
+  return String(input)
+    .replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g, '')
+    .replace(/<[^>]*>/g, '')
+    .trim()
+    .slice(0, maxLength);
+}
+
+function normalizeServerName(server: string): string {
+  const clean = sanitizeInputText(server, 100);
+  if (!clean) return 'FundedNext-Server 3';
+  const match = clean.match(/^FundedNext-Server\s*(\d+)$/i);
+  if (match) {
+    return `FundedNext-Server ${match[1]}`;
+  }
+  return clean;
+}
+
+function detectMarketType(ticker: string): string {
+  const t = ticker.toUpperCase();
+  if (
+    t.includes('USD') ||
+    t.includes('EUR') ||
+    t.includes('GBP') ||
+    t.includes('JPY') ||
+    t.includes('AUD') ||
+    t.includes('NZD') ||
+    t.includes('CAD') ||
+    t.includes('CHF')
+  ) {
+    return 'forex';
+  }
+  if (t.includes('BTC') || t.includes('ETH') || t.includes('SOL') || t.includes('CRYPTO')) {
+    return 'crypto';
+  }
+  if (
+    t.includes('NAS') ||
+    t.includes('US30') ||
+    t.includes('US500') ||
+    t.includes('SPX') ||
+    t.includes('NDX') ||
+    t.includes('NQ') ||
+    t.includes('ES') ||
+    t.includes('YM') ||
+    t.includes('MNQ') ||
+    t.includes('MES')
+  ) {
+    return 'futures';
+  }
+  if (t.includes('XAU') || t.includes('GOLD') || t.includes('OIL') || t.includes('WTI') || t.includes('CL') || t.includes('GC')) {
+    return 'futures';
+  }
+  return 'forex';
+}
+
+function parseSafeNumber(raw: unknown, fallback = 0): number {
+  if (typeof raw === 'number') return Number.isFinite(raw) ? raw : fallback;
+  if (raw === null || raw === undefined) return fallback;
+  let str = String(raw).trim();
+  if (!str) return fallback;
+
+  let isNegative = false;
+  if (str.startsWith('(') && str.endsWith(')')) {
+    isNegative = true;
+    str = str.slice(1, -1).trim();
+  }
+  if (str.includes('-')) isNegative = true;
+
+  let cleaned = str.replace(/[\u00A0\s]+/g, '').replace(/[^0-9.,]/g, '');
+  if (!cleaned) return fallback;
+
+  const hasComma = cleaned.includes(',');
+  const hasDot = cleaned.includes('.');
+  if (hasComma && hasDot) {
+    if (cleaned.lastIndexOf(',') > cleaned.lastIndexOf('.')) {
+      cleaned = cleaned.replace(/\./g, '').replace(',', '.');
+    } else {
+      cleaned = cleaned.replace(/,/g, '');
+    }
+  } else if (hasComma) {
+    const parts = cleaned.split(',');
+    if (parts.length > 2) {
+      cleaned = cleaned.replace(/,/g, '');
+    } else if (parts[1].length !== 3 || parts[0] === '0') {
+      cleaned = `${parts[0]}.${parts[1]}`;
+    } else {
+      cleaned = `${parts[0]}${parts[1]}`;
+    }
+  } else if (hasDot) {
+    const parts = cleaned.split('.');
+    if (parts.length > 2) cleaned = cleaned.replace(/\./g, '');
+  }
+
+  const num = Number.parseFloat(cleaned);
+  if (!Number.isFinite(num)) return fallback;
+  return isNegative ? -Math.abs(num) : num;
+}
+
+function computeExternalId(params: {
+  userId: string;
+  ticker: string;
+  tradeDate: string;
+  direction: string;
+  entryPrice: number;
+  exitPrice: number;
+  positionSize: number;
+  pnl: number;
+  rawId?: string;
+}): string {
+  const canonical = [
+    params.userId,
+    params.ticker,
+    params.tradeDate,
+    params.direction,
+    params.entryPrice.toFixed(5),
+    params.exitPrice.toFixed(5),
+    params.positionSize.toFixed(4),
+    params.pnl.toFixed(2),
+    params.rawId || '',
+  ].join('|');
+
+  return `bt_${crypto.createHash('sha256').update(canonical).digest('hex').slice(0, 24)}`;
+}
+
+function getSupabaseConfig(): { url: string; serviceKey: string; anonKey: string } | null {
+  const url = (process.env.SUPABASE_URL || process.env.NEXT_PUBLIC_SUPABASE_URL || '').trim();
+  const serviceKey = (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
+  const anonKey = (process.env.SUPABASE_ANON_KEY || '').trim();
+
+  if (!url || (!serviceKey && !anonKey)) {
+    return null;
+  }
+  return { url, serviceKey, anonKey };
 }
 
 export default async function handler(req: any, res: any) {
   try {
-    res.setHeader('Access-Control-Allow-Origin', '*');
-    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+    applySecurityHeaders(req, res);
 
     if (req.method === 'OPTIONS') {
-      return res.status(200).end();
+      return res.status(204).end();
     }
 
-    if (req.method === 'GET' || req.method === 'POST') {
-      const body = req.method === 'POST' ? (typeof req.body === 'string' ? JSON.parse(req.body) : (req.body || {})) : (req.query || {});
-      const login = body.login || body.accountId || '35211973';
-      const server = body.server || 'FundedNext-Server 3';
-      const platform = body.platform || 'mt5';
-      const password = body.password;
-      const userId = body.userId;
+    if (req.method !== 'GET' && req.method !== 'POST') {
+      return res.status(405).json({ success: false, error: 'Method Not Allowed' });
+    }
 
-      if (!METAAPI_TOKEN) {
-        throw new Error('METAAPI_TOKEN environment variable is not configured. Please provide a valid MetaApi token.');
-      }
+    const authHeader = req.headers?.authorization || req.headers?.Authorization || '';
+    const token = typeof authHeader === 'string' && authHeader.startsWith('Bearer ')
+      ? authHeader.slice(7).trim()
+      : '';
 
-      const headers = {
-        'auth-token': METAAPI_TOKEN,
-        'Content-Type': 'application/json',
-      };
-
-      const { metaApiAccountId, region, fullAccount } = await getOrCreateAndDeployAccount(
-        login,
-        server,
-        platform,
-        password,
-        METAAPI_TOKEN
-      );
-
-      const accountInfo = await fetchAccountInformation(metaApiAccountId, region, fullAccount, headers);
-      const balance = Number(accountInfo.balance) || 0;
-      const equity = Number(accountInfo.equity) || balance;
-      const currency = accountInfo.currency || 'USD';
-
-      // Fetch history deals
-      const startTime = new Date(Date.now() - 90 * 86400000).toISOString();
-      const endTime = new Date().toISOString();
-
-      let rawDeals: any[] = [];
-      const primaryBaseUrl = `https://mt-client-api-v1.${region}.agiliumtrade.ai`;
-      const dealsUrl = `${primaryBaseUrl}/users/current/accounts/${metaApiAccountId}/history-deals/time/${startTime}/${endTime}`;
-      const dealsRes = await safeFetch(dealsUrl, { headers }, `MetaApi-HistoryDeals-${region}`).catch(() => null);
-
-      if (dealsRes && dealsRes.ok) {
-        rawDeals = await dealsRes.json().catch(() => []);
-      } else if (dealsRes && dealsRes.status === 404) {
-        const dealsErrText = await dealsRes.text().catch(() => '');
-        if (dealsErrText.includes('matches your account region')) {
-          const fallbackRegions = STANDARD_REGIONS.filter(r => r !== region);
-          for (const fallbackReg of fallbackRegions) {
-            try {
-              const fbUrl = `https://mt-client-api-v1.${fallbackReg}.agiliumtrade.ai/users/current/accounts/${metaApiAccountId}/history-deals/time/${startTime}/${endTime}`;
-              const fbRes = await fetch(fbUrl, { headers });
-              if (fbRes.ok) {
-                rawDeals = await fbRes.json().catch(() => []);
-                break;
-              }
-            } catch {
-              // ignore DNS / network error on fallback
-            }
-          }
-        }
-      }
-
-      const filteredDeals = (Array.isArray(rawDeals) ? rawDeals : []).filter((d: any) => {
-        if (d.type === 'DEAL_TYPE_BALANCE' || d.type === 'DEAL_TYPE_CREDIT') return false;
-        if (d.entry && d.entry !== 'DEAL_ENTRY_OUT' && d.entry !== 'DEAL_ENTRY_INOUT') return false;
-        return d.type === 'DEAL_TYPE_BUY' || d.type === 'DEAL_TYPE_SELL';
+    if (!token) {
+      return res.status(401).json({
+        success: false,
+        error: 'Unauthorized: Bearer session token is required.',
       });
+    }
 
-      const formattedTrades: StandardTradeRecord[] = filteredDeals.map((d: any) => ({
-        user_id: userId || 'anonymous',
-        ticker: d.symbol || 'EURUSD',
-        market_type: (d.symbol?.toUpperCase().includes('USD') || d.symbol?.toUpperCase().includes('EUR')) ? 'forex' : 'futures',
-        direction: (d.type === 'DEAL_TYPE_BUY' ? 'long' : 'short') as 'long' | 'short',
-        entry_price: d.price || 1.0,
-        exit_price: d.price || 1.0,
-        position_size: d.volume || 1.0,
-        pnl: Number(d.profit) || 0,
-        fees: Number(d.commission || 0) + Number(d.fee || 0),
-        trade_date: d.time ? new Date(d.time).toISOString().split('T')[0] : new Date().toISOString().split('T')[0],
-        status: ((Number(d.profit) || 0) > 0 ? 'win' : (Number(d.profit) || 0) < 0 ? 'loss' : 'breakeven') as 'win' | 'loss' | 'breakeven',
-        notes: `MetaApi Live Sync: Deal #${d.id || 'N/A'} on ${d.symbol || 'Unknown'}.`,
-        tags: ['#MT5_Sync', '#MetaApi', fullAccount.server || server],
-      }));
+    const config = getSupabaseConfig();
+    if (!config) {
+      return res.status(503).json({
+        success: false,
+        error: 'Server Supabase configuration is missing.',
+      });
+    }
 
-      const totalNetPnl = formattedTrades.reduce((sum, t) => sum + t.pnl, 0);
+    const authClient: SupabaseClient = createClient(config.url, config.serviceKey || config.anonKey, {
+      auth: { persistSession: false, autoRefreshToken: false },
+    });
 
-      if (userId && userId !== 'anonymous' && formattedTrades.length > 0) {
-        const payloadWithUser = formattedTrades.map(t => ({
-          ...t,
-          user_id: userId,
-          created_at: new Date().toISOString(),
-        }));
+    const { data: authData, error: authError } = await authClient.auth.getUser(token);
+    if (authError || !authData?.user) {
+      return res.status(401).json({
+        success: false,
+        error: 'Unauthorized: Invalid or expired session token.',
+      });
+    }
 
-        const { error: dbErr } = await supabaseAdmin.from('trades').insert(payloadWithUser);
-        if (dbErr) {
-          throw new Error(`Supabase trades table upsert error: ${dbErr.message}`);
-        }
+    const verifiedUserId = authData.user.id;
+    const rateKey = `sync:${verifiedUserId}`;
+    if (!checkRateLimit(rateKey, res)) {
+      return res.status(429).json({
+        success: false,
+        error: 'Too many sync requests. Please wait before retrying.',
+      });
+    }
+
+    const dbClient: SupabaseClient = config.serviceKey
+      ? authClient
+      : createClient(config.url, config.anonKey, {
+          auth: { persistSession: false, autoRefreshToken: false },
+          global: { headers: { Authorization: `Bearer ${token}` } },
+        });
+
+    let body: Record<string, any> = {};
+    if (req.method === 'POST') {
+      if (typeof req.body === 'string') {
         try {
-          await supabaseAdmin.from('journal_logs').insert(payloadWithUser);
+          body = JSON.parse(req.body);
         } catch {
-          // secondary log non-fatal
+          return res.status(400).json({ success: false, error: 'Malformed JSON request body.' });
         }
+      } else {
+        body = req.body || {};
       }
+    } else {
+      body = req.query || {};
+    }
 
-      const timeStr = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }) + ' EST';
-
-      return res.status(200).json({
-        success: true,
-        balance,
-        equity,
-        currency,
-        count: formattedTrades.length,
-        totalPnl: totalNetPnl,
-        tradesSynced: formattedTrades.length,
-        netPnl: totalNetPnl,
-        trades: formattedTrades,
-        syncedAt: `Just now (${timeStr})`,
-        source: 'metaapi-regional-rest',
+    if (body.userId && String(body.userId) !== verifiedUserId) {
+      return res.status(403).json({
+        success: false,
+        error: 'Forbidden: userId does not match authenticated session.',
       });
     }
 
-    return res.status(405).json({ error: 'Method Not Allowed' });
+    const server = normalizeServerName(body.server || 'FundedNext-Server 3');
+    const startingBalanceRaw = body.startingBalance !== undefined ? Number(body.startingBalance) : 50000;
+    const startingBalance =
+      Number.isFinite(startingBalanceRaw) && startingBalanceRaw > 0 && startingBalanceRaw <= 100_000_000
+        ? Math.round(startingBalanceRaw * 100) / 100
+        : 50000;
+
+    const incomingTrades = Array.isArray(body.trades) ? body.trades : [];
+    if (incomingTrades.length > MAX_TRADES_PER_SYNC) {
+      return res.status(400).json({
+        success: false,
+        error: `Batch limit exceeded: maximum ${MAX_TRADES_PER_SYNC} trades per sync request.`,
+      });
+    }
+
+    const now = new Date();
+    const fallbackDateStr = now.toISOString().split('T')[0];
+    const dedupMap = new Map<string, StandardTradeRecord>();
+
+    for (const rawTrade of incomingTrades) {
+      if (!rawTrade || typeof rawTrade !== 'object') continue;
+
+      // Filter MT5 balance/credit & opening-only legs if raw deals are forwarded
+      const dealType = String(rawTrade.type || '').toUpperCase();
+      const dealEntry = String(rawTrade.entry || '').toUpperCase();
+      if (
+        dealType === 'DEAL_TYPE_BALANCE' ||
+        dealType === 'DEAL_TYPE_CREDIT' ||
+        dealType === 'DEAL_TYPE_COMMISSION' ||
+        dealEntry === 'DEAL_ENTRY_IN'
+      ) {
+        continue;
+      }
+
+      const rawSymbol = sanitizeInputText(rawTrade.ticker || rawTrade.symbol || 'EURUSD', 32)
+        .toUpperCase()
+        .replace(/[^A-Z0-9._-]/g, '');
+      if (!rawSymbol) continue;
+
+      const sideStr = sanitizeInputText(rawTrade.direction || rawTrade.side || rawTrade.type || 'long', 24).toLowerCase();
+      const direction: 'long' | 'short' =
+        sideStr.includes('sell') || sideStr.includes('short') ? 'short' : 'long';
+
+      const entryPrice = Math.max(0.00001, parseSafeNumber(rawTrade.entry_price ?? rawTrade.entryPrice ?? rawTrade.open_price ?? rawTrade.openPrice, 1));
+      const exitPrice = Math.max(0.00001, parseSafeNumber(rawTrade.exit_price ?? rawTrade.exitPrice ?? rawTrade.close_price ?? rawTrade.closePrice, entryPrice));
+      const positionSize = Math.max(0.0001, Math.abs(parseSafeNumber(rawTrade.position_size ?? rawTrade.positionSize ?? rawTrade.lots ?? rawTrade.volume ?? rawTrade.qty, 1)));
+
+      const commission = Math.abs(parseSafeNumber(rawTrade.commission ?? rawTrade.fees ?? rawTrade.fee, 0));
+      const swap = parseSafeNumber(rawTrade.swap, 0);
+      const totalFees = Math.round((commission + Math.abs(swap)) * 100) / 100;
+
+      // Use explicit net pnl if provided, else profit + swap - commission
+      const rawProfit = rawTrade.pnl ?? rawTrade.net_pnl;
+      const computedPnl =
+        rawProfit !== undefined
+          ? parseSafeNumber(rawProfit, 0)
+          : parseSafeNumber(rawTrade.profit, 0) + swap - commission;
+      const pnl = Math.round(computedPnl * 100) / 100;
+
+      const status: 'win' | 'loss' | 'breakeven' = pnl > 0 ? 'win' : pnl < 0 ? 'loss' : 'breakeven';
+      const rawDate = sanitizeInputText(rawTrade.trade_date || rawTrade.tradeDate || rawTrade.time || fallbackDateStr, 40);
+      const tradeDate = rawDate.includes('T') ? rawDate.split('T')[0] : rawDate.split(' ')[0] || fallbackDateStr;
+
+      const rawExternalId = sanitizeInputText(rawTrade.external_id || rawTrade.externalId || rawTrade.dealId || rawTrade.ticket || '', 64);
+      const externalId = rawExternalId || computeExternalId({
+        userId: verifiedUserId,
+        ticker: rawSymbol,
+        tradeDate,
+        direction,
+        entryPrice,
+        exitPrice,
+        positionSize,
+        pnl,
+      });
+
+      const marketType = detectMarketType(rawSymbol);
+      const sanitizedTags = Array.isArray(rawTrade.tags)
+        ? rawTrade.tags.slice(0, 10).map((tag: unknown) => sanitizeInputText(tag, 40)).filter(Boolean)
+        : ['#MT5_Direct', '#Prop_Ledger', server];
+
+      const notes =
+        sanitizeInputText(rawTrade.notes, 400) ||
+        `Direct MT5 Sync: ${rawSymbol} ${direction.toUpperCase()} ${positionSize} Lot(s) on ${server}.`;
+
+      if (!dedupMap.has(externalId)) {
+        dedupMap.set(externalId, {
+          user_id: verifiedUserId,
+          ticker: rawSymbol,
+          asset_class: marketType,
+          market_type: marketType,
+          direction,
+          entry_price: entryPrice,
+          exit_price: exitPrice,
+          position_size: positionSize,
+          pnl,
+          fees: totalFees,
+          trade_date: tradeDate,
+          outcome: status,
+          status,
+          notes,
+          tags: sanitizedTags,
+          external_id: externalId,
+          created_at: now.toISOString(),
+        });
+      }
+    }
+
+    const normalizedTrades = Array.from(dedupMap.values());
+
+    if (normalizedTrades.length > 0) {
+      const { error: upsertErr } = await dbClient
+        .from('trades')
+        .upsert(normalizedTrades, { onConflict: 'user_id,external_id', ignoreDuplicates: true });
+
+      if (upsertErr) {
+        // Fallback if unique index hasn't been applied yet: filter out existing external_id records
+        const extIds = normalizedTrades.map((t) => t.external_id);
+        const { data: existing } = await dbClient
+          .from('trades')
+          .select('external_id')
+          .eq('user_id', verifiedUserId)
+          .in('external_id', extIds);
+
+        const existingSet = new Set((existing || []).map((r: any) => r.external_id).filter(Boolean));
+        const freshRows = normalizedTrades.filter((t) => !existingSet.has(t.external_id));
+        if (freshRows.length > 0) {
+          await dbClient.from('trades').insert(freshRows);
+        }
+      }
+    }
+
+    let allUserTrades: any[] = [];
+    let totalNetPnl = Math.round(normalizedTrades.reduce((sum, t) => sum + t.pnl, 0) * 100) / 100;
+
+    const { data: fetchedTrades, error: fetchErr } = await dbClient
+      .from('trades')
+      .select('*')
+      .eq('user_id', verifiedUserId)
+      .order('trade_date', { ascending: false });
+
+    if (!fetchErr && Array.isArray(fetchedTrades)) {
+      allUserTrades = fetchedTrades;
+      totalNetPnl = Math.round(fetchedTrades.reduce((sum, t) => sum + (Number(t.pnl) || 0), 0) * 100) / 100;
+    }
+
+    const totalTradesCount = allUserTrades.length;
+    const liveBalance = Math.round((startingBalance + totalNetPnl) * 100) / 100;
+    const bodyBalance = body.balance !== undefined ? Number(body.balance) : NaN;
+    const bodyEquity = body.equity !== undefined ? Number(body.equity) : NaN;
+    const finalBalance = Number.isFinite(bodyBalance) ? bodyBalance : liveBalance;
+    const finalEquity = Number.isFinite(bodyEquity) ? bodyEquity : liveBalance;
+
+    const timeStr = `${now.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', second: '2-digit' })} EST`;
+
+    return res.status(200).json({
+      success: true,
+      data: {
+        balance: finalBalance,
+        equity: finalEquity,
+        currency: 'USD',
+        count: totalTradesCount,
+        totalPnl: totalNetPnl,
+        tradesSynced: normalizedTrades.length,
+        netPnl: totalNetPnl,
+        trades: normalizedTrades.length > 0 ? normalizedTrades : allUserTrades,
+        syncedAt: `Just now (${timeStr})`,
+        source: 'direct-prop-engine',
+      },
+    });
   } catch (error: any) {
-    console.error('[API /api/broker/sync Error]:', error);
-    const causeStr = error?.cause ? String(error.cause?.message || error.cause?.code || error.cause) : undefined;
+    console.error('[API /api/broker/sync Error]:', error?.message || error);
     return res.status(500).json({
-      error: error?.message || 'Internal Server Error',
-      cause: causeStr,
-      stack: error?.stack || null,
+      success: false,
+      error: 'Internal Server Error while synchronizing broker trades.',
     });
   }
 }

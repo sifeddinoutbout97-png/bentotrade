@@ -28,9 +28,10 @@ import {
   Database
 } from 'lucide-react';
 import { toast } from 'sonner';
-import { cn, formatCurrency } from '@/lib/utils';
+import { cn } from '@/lib/utils';
 import { useAuth } from '@/lib/auth';
 import { useTrades } from '@/context/TradeContext';
+import { connectBrokerAccount, syncBrokerTrades } from '@/services/brokerService';
 
 export type BrokerPlatform = 
   | 'rithmic' 
@@ -261,7 +262,7 @@ export const LiveBrokerSync: React.FC = () => {
     }
   };
 
-  // Pre-fill demo prop firm credentials
+  // Pre-fill demo prop firm account metadata (without hardcoded secrets)
   const handleLoadDemoPreset = (preset: 'fundednext' | 'ftmo' | 'apex') => {
     if (preset === 'fundednext') {
       setPlatform('mt5');
@@ -269,83 +270,61 @@ export const LiveBrokerSync: React.FC = () => {
       setCustomServer('');
       setAccountId('35211973');
       setUsername('funded_pro_quant');
-      setPassword('MetaVault#2026!');
+      setPassword('');
       setFrequency('realtime');
-      toast.info('Loaded FundedNext MT5 Demo credentials (Server 3).');
+      toast.info('Loaded FundedNext MT5 profile (Server 3).');
     } else if (preset === 'ftmo') {
       setPlatform('mt5');
       setServer('FTMO-Server');
       setCustomServer('');
       setAccountId('8492015');
       setUsername('ftmo_challenger_84');
-      setPassword('FTMOVault#2026!');
+      setPassword('');
       setFrequency('realtime');
-      toast.info('Loaded FTMO MT5 credentials.');
+      toast.info('Loaded FTMO MT5 profile.');
     } else {
       setPlatform('rithmic');
       setServer('Apex Trader Funding');
       setCustomServer('');
       setAccountId('APEX-771924');
       setUsername('apex_trader_pro');
-      setPassword('ApexVault#2026!');
+      setPassword('');
       setFrequency('realtime');
-      toast.info('Loaded Apex Trader Funding credentials.');
+      toast.info('Loaded Apex Trader Funding profile.');
     }
   };
 
-  // Synchronize trades via /api/broker/sync and refresh trade ledger
+  // Synchronize trades via authenticated /api/broker/sync and refresh trade ledger
   const triggerBlotterSync = async (targetServer: string) => {
     try {
-      const res = await fetch('/api/broker/sync', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          login: accountId,
-          server: targetServer,
-          platform,
-          accountId,
-          userId: user?.id,
-          force: true,
-        }),
+      const data = await syncBrokerTrades({
+        login: accountId,
+        server: targetServer,
+        platform,
+        accountId,
+        force: true,
       });
 
-      if (!res.ok) {
-        let errMessage = 'Failed to reach backend API';
-        try {
-          const errData = await res.json();
-          if (errData && errData.error) errMessage = errData.error;
-        } catch {
-          // ignore parsing error
-        }
-        throw new Error(errMessage);
-      }
-
-      const data = await res.json();
-      console.log("Live Sync Response:", data);
-
-      // Update state variables strictly using data.balance, data.equity, data.count, and data.totalPnl
       setAccountBalance(data.balance);
       setAccountEquity(data.equity);
       setSyncedTradeCount(data.count);
       setTotalSyncedPnl(data.totalPnl);
       if (data.currency) setAccountCurrency(data.currency);
 
-      // Update the success toast to dynamically read the count:
       if (data.count === 0) {
-        toast.info("Synced 0 trades. Account is up to date.");
+        toast.info('Synced 0 trades. Account is up to date.');
       } else {
-        toast.success(`Synced ${data.count} trades! Net PnL: $${data.totalPnl.toFixed(2)}`);
+        toast.success(`Synced ${data.count} trades! Net PnL: $${Number(data.totalPnl || 0).toFixed(2)}`);
       }
 
-      // Trigger context refetch so heatmap, blotter, and analytics update immediately
       if (refetchTrades) {
         await refetchTrades().catch(() => {});
       }
 
       return data;
     } catch (error: any) {
-      console.error("Sync error:", error);
-      toast.error(error.message || "Failed to reach backend API");
+      console.error('Sync error:', error);
+      toast.error(error?.message || 'Failed to sync broker ledger.');
       return null;
     }
   };
@@ -354,8 +333,12 @@ export const LiveBrokerSync: React.FC = () => {
   const handleConnect = async () => {
     const effectiveServer = server === 'Custom Server Entry...' ? customServer.trim() : server;
 
+    if (!user) {
+      toast.error('Please sign in before connecting a broker account.');
+      return;
+    }
     if (server === 'Custom Server Entry...' && !customServer.trim()) {
-      toast.error('Please enter your custom broker server string (e.g. FundedNext-Server4).');
+      toast.error('Please enter your custom broker server string (e.g. FundedNext-Server 4).');
       return;
     }
     if (!accountId.trim()) {
@@ -370,89 +353,62 @@ export const LiveBrokerSync: React.FC = () => {
       toast.error('Username or User ID is required.');
       return;
     }
-    if (!password.trim()) {
-      toast.error('Password or API Secret is required for handshake.');
-      return;
-    }
 
     setConnectionState('AUTHENTICATING');
-    setHandshakeStep('Establishing handshake with server...');
+    setHandshakeStep('Establishing authenticated uplink...');
 
-    // Phase 1: TLS Handshake & MetaApi Gateway
     const t1 = setTimeout(() => {
-      setHandshakeStep(`Initializing MetaApi Cloud SDK gateway for ${effectiveServer}...`);
-    }, 450);
+      setHandshakeStep(`Registering Direct Ledger Gateway for ${effectiveServer}...`);
+    }, 350);
 
-    // Phase 2: Session Uplink & Terminal Verification
     const t2 = setTimeout(() => {
-      setHandshakeStep(`Authenticating credentials & TLS socket for ${accountId}...`);
-    }, 1050);
-
-    // Phase 3: Telemetry Synchronization
-    const t3 = setTimeout(() => {
-      setHandshakeStep(`Synchronizing account telemetry and trade history...`);
-    }, 1650);
+      setHandshakeStep(`Verifying session scope for ${accountId}...`);
+    }, 850);
 
     try {
-      const response = await fetch('/api/broker/connect', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          login: accountId,
-          password,
-          server: effectiveServer,
-          platform,
-          accountId,
-          userId: user?.id,
-        }),
-      }).catch((fetchErr) => {
-        console.warn('Network issue reaching /api/broker/connect:', fetchErr);
-        return null;
+      const connectData = await connectBrokerAccount({
+        login: accountId.trim(),
+        server: effectiveServer,
+        platform,
+        accountId: accountId.trim(),
       });
 
       clearTimeout(t1);
       clearTimeout(t2);
-      clearTimeout(t3);
 
-      let connectData: any = null;
-      if (response && response.ok) {
-        connectData = await response.json().catch(() => null);
-      }
+      const balance =
+        connectData.balance !== undefined && connectData.balance !== null
+          ? Number(connectData.balance)
+          : connectData.account?.balance ?? null;
+      const equity =
+        connectData.equity !== undefined && connectData.equity !== null
+          ? Number(connectData.equity)
+          : connectData.account?.equity ?? null;
+      const currency = connectData.currency || connectData.account?.currency || 'USD';
 
-      if (connectData) {
-        const balance = connectData.balance !== undefined && connectData.balance !== null 
-          ? Number(connectData.balance) 
-          : (connectData.account?.balance ?? null);
-        const equity = connectData.equity !== undefined && connectData.equity !== null 
-          ? Number(connectData.equity) 
-          : (connectData.account?.equity ?? null);
-        const currency = connectData.currency || connectData.account?.currency || 'USD';
-
-        if (balance !== null) setAccountBalance(balance);
-        if (equity !== null) setAccountEquity(equity);
-        if (currency) setAccountCurrency(currency);
-        if (connectData.account?.latencyMs) setLatencyMs(connectData.account.latencyMs);
-        if (connectData.account?.leverage) setAccountLeverage(connectData.account.leverage);
-      }
+      if (balance !== null) setAccountBalance(balance);
+      if (equity !== null) setAccountEquity(equity);
+      if (currency) setAccountCurrency(currency);
+      if (connectData.account?.latencyMs) setLatencyMs(connectData.account.latencyMs);
+      if (connectData.account?.leverage) setAccountLeverage(connectData.account.leverage);
 
       const now = new Date();
-      const timeStr = now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }) + ' EST';
+      const timeStr = `${now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })} EST`;
       setLastSyncedText(`Just now (${timeStr})`);
       setConnectionState('CONNECTED');
 
-      // Save connection safely to localStorage
       const connData: SavedConnectionData = {
         platform,
         server: effectiveServer,
-        accountId,
-        username,
+        accountId: accountId.trim(),
+        username: username.trim(),
         frequency,
         connectedAt: now.toISOString(),
         lastSyncedAt: `Just now (${timeStr})`,
-        accountBalance: connectData?.balance ?? null,
-        accountEquity: connectData?.equity ?? null,
-        accountCurrency: connectData?.currency || 'USD',
-        latencyMs: connectData?.account?.latencyMs || 14
+        accountBalance: balance,
+        accountEquity: equity,
+        accountCurrency: currency,
+        latencyMs: connectData.account?.latencyMs || 14,
       };
 
       if (typeof window !== 'undefined') {
@@ -463,20 +419,19 @@ export const LiveBrokerSync: React.FC = () => {
         }
       }
 
-      toast.success(`🟢 Uplink Active! Connected to ${effectiveServer} (${accountId}).`, {
-        description: connectData?.message || 'MetaTrader 5 Bridge connected. Execution fills will populate your journal in real-time.'
+      toast.success(`Uplink Active! Connected to ${effectiveServer} (${accountId}).`, {
+        description:
+          connectData.message ||
+          'Direct Native Ledger Gateway connected. Trade executions populate your journal automatically.',
       });
 
-      // Synchronize initial trade batch into Supabase and update metrics
       await triggerBlotterSync(effectiveServer);
-
     } catch (err: any) {
       clearTimeout(t1);
       clearTimeout(t2);
-      clearTimeout(t3);
       setConnectionState('IDLE');
       console.error('Connection handshake error:', err);
-      toast.error(`Handshake failed: ${err?.message || 'Network error'}`);
+      toast.error(`Connection failed: ${err?.message || 'Unauthorized or network error'}`);
     }
   };
 
@@ -684,7 +639,7 @@ export const LiveBrokerSync: React.FC = () => {
                   <span className="text-[10px] text-zinc-500">RTT</span>
                 </div>
                 <span className="text-[10px] font-mono text-zinc-500 truncate block">
-                  MetaApi v24.1
+                  Direct Ledger v6.0
                 </span>
               </div>
 
@@ -708,7 +663,7 @@ export const LiveBrokerSync: React.FC = () => {
               <div className="flex items-center gap-2 text-xs font-mono text-zinc-400">
                 <Radio size={14} className="text-emerald-400 animate-pulse shrink-0" />
                 <span>
-                  Listening for real-time order executions on {server} via MetaApi Cloud Bridge
+                  Listening for real-time order executions on {server} via Direct Prop Webhook Bridge
                 </span>
               </div>
 
@@ -840,10 +795,10 @@ export const LiveBrokerSync: React.FC = () => {
                 </p>
               </div>
 
-              {/* 5. Password / API Secret */}
+              {/* 5. Bridge Webhook Key (Optional) */}
               <div className="space-y-2">
                 <label className="text-xs font-mono font-bold text-zinc-300 uppercase tracking-wider block">
-                  Password / API Secret
+                  Local Bridge Key (Optional)
                 </label>
                 <div className="relative">
                   <input
@@ -851,20 +806,20 @@ export const LiveBrokerSync: React.FC = () => {
                     type={showPassword ? 'text' : 'password'}
                     value={password}
                     onChange={(e) => setPassword(e.target.value)}
-                    placeholder="••••••••••••••••"
+                    placeholder="Optional webhook secret"
                     className="w-full bg-zinc-900/90 border border-zinc-800 focus:border-emerald-500 hover:border-zinc-700 text-zinc-200 placeholder-zinc-600 text-xs font-mono rounded-xl px-3.5 py-2.5 pr-10 outline-none transition-colors disabled:opacity-50"
                   />
                   <button
                     type="button"
                     onClick={() => setShowPassword(!showPassword)}
                     className="absolute right-3 top-1/2 -translate-y-1/2 text-zinc-500 hover:text-zinc-300 transition-colors"
-                    title={showPassword ? 'Hide password' : 'Show password'}
+                    title={showPassword ? 'Hide bridge key' : 'Show bridge key'}
                   >
                     {showPassword ? <EyeOff size={15} /> : <Eye size={15} />}
                   </button>
                 </div>
                 <p className="text-[11px] font-mono text-zinc-500">
-                  Handshake token protected by zero-knowledge enclave
+                  Never stored in browser storage; optional for local MT5 Python/MQL5 scripts
                 </p>
               </div>
 

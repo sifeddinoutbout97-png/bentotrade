@@ -58,6 +58,7 @@ export const UserManagementModal: React.FC<UserManagementModalProps> = ({
   const [role, setRole] = useState<string>('user');
   const [status, setStatus] = useState<string>('active');
   const [isUpdating, setIsUpdating] = useState(false);
+  const [confirmPurge, setConfirmPurge] = useState(false);
 
   useEffect(() => {
     if (user) {
@@ -143,11 +144,14 @@ export const UserManagementModal: React.FC<UserManagementModalProps> = ({
   };
 
   const handleReset = async () => {
-    const confirmation = window.confirm(
-      "CONFIRM_DATA_PURGE: Are you absolutely sure you want to WIPEOUT ALL journal entries for this user? This action is IRREVERSIBLE."
-    );
-    if (!confirmation) return;
+    if (!confirmPurge) {
+      setConfirmPurge(true);
+      setTimeout(() => setConfirmPurge(false), 4000);
+      toast.warning('Click Purge again within 4 seconds to permanently wipe user trades.');
+      return;
+    }
 
+    setConfirmPurge(false);
     try {
       setIsUpdating(true);
       await onResetJournal(user.id);
@@ -308,7 +312,7 @@ export const UserManagementModal: React.FC<UserManagementModalProps> = ({
                 onClick={handleReset}
               >
                 <Trash2 className="w-3.5 h-3.5 mr-1.5" />
-                Purge Journal
+                {confirmPurge ? 'Confirm Purge?' : 'Purge Journal'}
               </Button>
             </div>
           </div>

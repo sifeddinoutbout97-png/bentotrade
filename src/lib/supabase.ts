@@ -5,17 +5,21 @@
 
 import { createClient, SupabaseClient } from '@supabase/supabase-js';
 
-const supabaseUrl = import.meta.env.VITE_SUPABASE_URL || 'https://yaqigszrmgorhxmvdvif.supabase.co';
-const supabaseAnonKey = import.meta.env.VITE_SUPABASE_ANON_KEY || 'sb_publishable_yBPJdgdVo6dXBbIz4dZTrA_8JgBJPg5';
+const envUrl = (import.meta.env.VITE_SUPABASE_URL || '').trim();
+const envAnonKey = (import.meta.env.VITE_SUPABASE_ANON_KEY || '').trim();
 
-if (!import.meta.env.VITE_SUPABASE_URL || !import.meta.env.VITE_SUPABASE_ANON_KEY) {
+export const isSupabaseConfigured = Boolean(envUrl && envAnonKey);
+
+if (!isSupabaseConfigured) {
   console.warn(
-    'Supabase environment variables (VITE_SUPABASE_URL / VITE_SUPABASE_ANON_KEY) missing; fallback active.'
+    'Supabase environment variables (VITE_SUPABASE_URL / VITE_SUPABASE_ANON_KEY) are missing.'
   );
 }
 
-// In-process lock implementation to prevent Web Locks API (navigator.locks) contention and lock-stealing errors
-// in iframes and concurrent component lifecycle requests
+const supabaseUrl = envUrl || 'https://placeholder.supabase.co';
+const supabaseAnonKey = envAnonKey || 'placeholder-anon-key';
+
+// In-process lock implementation to prevent Web Locks API contention in iframes
 const inProcessLock = async <R>(_name: string, _acquireTimeout: number, fn: () => Promise<R>): Promise<R> => {
   return await fn();
 };
@@ -31,21 +35,20 @@ export const supabase: SupabaseClient = createClient(supabaseUrl, supabaseAnonKe
 
 export const getSupabase = (): SupabaseClient => supabase;
 
-/**
- * Detects whether an error from Supabase / PostgREST is due to an expired JWT.
- */
 export const isJwtExpiredError = (err: any): boolean => {
   if (!err) return false;
   const code = err.code || err?.error?.code || err?.status;
   const message = err.message || err?.error?.message || err?.error_description || (typeof err === 'string' ? err : '');
   const stringified = typeof err === 'object' ? JSON.stringify(err) : '';
-  return code === 'PGRST303' || 
-         /jwt expired/i.test(message) || 
-         /invalid refresh token/i.test(message) ||
-         /refresh token not found/i.test(message) ||
-         /PGRST303/i.test(stringified) ||
-         /jwt expired/i.test(stringified) ||
-         /invalid refresh token/i.test(stringified);
+  return (
+    code === 'PGRST303' ||
+    /jwt expired/i.test(message) ||
+    /invalid refresh token/i.test(message) ||
+    /refresh token not found/i.test(message) ||
+    /PGRST303/i.test(stringified) ||
+    /jwt expired/i.test(stringified) ||
+    /invalid refresh token/i.test(stringified)
+  );
 };
 
 export const clearStaleAuthStorage = async () => {
@@ -68,10 +71,6 @@ export const clearStaleAuthStorage = async () => {
 
 let refreshPromise: Promise<boolean> | null = null;
 
-/**
- * Safely refreshes the Supabase session, deduplicating concurrent calls.
- * Returns true if refresh succeeded with a valid session, false otherwise.
- */
 export const safeRefreshSession = async (): Promise<boolean> => {
   if (refreshPromise) {
     return refreshPromise;
@@ -85,8 +84,6 @@ export const safeRefreshSession = async (): Promise<boolean> => {
         if (/refresh token/i.test(msg) || /invalid/i.test(msg) || error?.status === 400) {
           console.warn('Invalid refresh token detected. Clearing stale auth session.');
           await clearStaleAuthStorage();
-        } else {
-          console.warn('Session refresh note:', msg || 'No active session to refresh');
         }
         return false;
       }
@@ -103,10 +100,6 @@ export const safeRefreshSession = async (): Promise<boolean> => {
   return refreshPromise;
 };
 
-/**
- * Proactively verifies if the current session token is still valid.
- * If expired or expiring within 15 seconds, refreshes it before queries fire.
- */
 export const ensureFreshSession = async (): Promise<string | null> => {
   try {
     const { data: { session } } = await supabase.auth.getSession();
@@ -115,7 +108,6 @@ export const ensureFreshSession = async (): Promise<string | null> => {
     const expiresAt = session.expires_at;
     const nowInSeconds = Math.floor(Date.now() / 1000);
 
-    // If token is expired or expires in under 15 seconds, refresh now
     if (expiresAt && expiresAt - nowInSeconds <= 15) {
       const success = await safeRefreshSession();
       if (success) {
@@ -130,33 +122,25 @@ export const ensureFreshSession = async (): Promise<string | null> => {
   }
 };
 
-/**
- * Wraps a Supabase operation with automatic JWT expiration retry.
- * If a PGRST303 / "JWT expired" error occurs, refreshes the session and retries.
- */
 export const withAuthRetry = async <T>(operation: () => Promise<T>): Promise<T> => {
-  // Proactively check freshness before executing
   await ensureFreshSession().catch(() => {});
 
   try {
     return await operation();
   } catch (err: any) {
     if (isJwtExpiredError(err)) {
-      console.warn('JWT expired detected (PGRST303). Refreshing Supabase session and retrying...');
       const refreshed = await safeRefreshSession();
       if (refreshed) {
         try {
           return await operation();
         } catch (retryErr: any) {
           if (isJwtExpiredError(retryErr)) {
-            console.warn('Session refresh did not resolve expired JWT. Clearing stale auth.');
             await supabase.auth.signOut().catch(() => {});
             throw new Error('Your session has expired. Please sign in again.');
           }
           throw retryErr;
         }
       } else {
-        console.warn('Unable to refresh expired session. Clearing stale auth.');
         await supabase.auth.signOut().catch(() => {});
         throw new Error('Your session has expired. Please sign in again.');
       }

@@ -8,14 +8,14 @@ import { Trade } from '@/types';
 import { supabase, isJwtExpiredError } from '@/lib/supabase';
 import { useAuth } from '@/lib/auth';
 import { getMarketTypeFromTicker } from '@/lib/utils';
-import { 
-  getAllTrades, 
-  createTrade as apiCreateTrade, 
-  deleteTrade as apiDeleteTrade, 
-  deleteAllTrades as apiDeleteAllTrades, 
+import {
+  getAllTrades,
+  createTrade as apiCreateTrade,
+  deleteTrade as apiDeleteTrade,
+  deleteAllTrades as apiDeleteAllTrades,
   updateTrade as apiUpdateTrade,
-  bulkCreateTrades as apiBulkCreateTrades
-} from '@/lib/trades';
+  bulkCreateTrades as apiBulkCreateTrades,
+} from '@/services/tradeService';
 import { RealtimeChannel } from '@supabase/supabase-js';
 
 interface TradeContextType {
@@ -34,9 +34,27 @@ interface TradeContextType {
 
 const TradeContext = createContext<TradeContextType | undefined>(undefined);
 
+function deduplicateTrades(list: Trade[]): Trade[] {
+  const byId = new Map<string, Trade>();
+  const seenExternalIds = new Set<string>();
+
+  for (const t of list) {
+    if (!t || !t.id) continue;
+    if (t.external_id && seenExternalIds.has(t.external_id) && !byId.has(t.id)) {
+      continue;
+    }
+    if (t.external_id) seenExternalIds.add(t.external_id);
+    byId.set(t.id, t);
+  }
+
+  return Array.from(byId.values()).sort(
+    (a, b) => new Date(b.trade_date).getTime() - new Date(a.trade_date).getTime()
+  );
+}
+
 export const TradeProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const { user: authUser, impersonatingUserId } = useAuth();
-  const effectiveUserId = impersonatingUserId || authUser?.id || null;
+  const { user: authUser, isAdmin, impersonatingUserId } = useAuth();
+  const effectiveUserId = (isAdmin && impersonatingUserId) ? impersonatingUserId : authUser?.id || null;
 
   const [trades, setTrades] = useState<Trade[]>([]);
   const [loading, setLoading] = useState<boolean>(true);
@@ -55,10 +73,8 @@ export const TradeProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     setError(null);
 
     try {
-      // Fetch user's trades from Supabase
       const data = await getAllTrades(effectiveUserId);
 
-      // Retroactive Fix Logic for market_type
       const fixedTrades = await Promise.all(
         data.map(async (trade) => {
           if (!trade.market_type || (trade.market_type as any) === 'UNKNOWN') {
@@ -66,7 +82,7 @@ export const TradeProvider: React.FC<{ children: React.ReactNode }> = ({ childre
             const newType = getMarketTypeFromTicker(ticker);
             if (trade.market_type !== newType) {
               try {
-                await apiUpdateTrade(trade.id, { market_type: newType });
+                await apiUpdateTrade(trade.id, { market_type: newType }, effectiveUserId);
                 return { ...trade, market_type: newType };
               } catch {
                 return trade;
@@ -77,38 +93,24 @@ export const TradeProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         })
       );
 
-      // Deduplicate trades by ID to prevent duplicate key errors
-      const uniqueTradesMap = new Map<string, Trade>();
-      fixedTrades.forEach((t) => {
-        if (t && t.id) {
-          uniqueTradesMap.set(t.id, t);
-        }
-      });
-      const uniqueTrades = Array.from(uniqueTradesMap.values()).sort(
-        (a, b) => new Date(b.trade_date).getTime() - new Date(a.trade_date).getTime()
-      );
-
-      setTrades(uniqueTrades);
+      setTrades(deduplicateTrades(fixedTrades));
     } catch (err: any) {
       if (isJwtExpiredError(err)) {
-        console.warn('Session expired while fetching trades. State cleared.');
         setTrades([]);
         setError('Your session has expired. Please sign in again.');
       } else {
         console.error('Error fetching global trades:', err);
-        setError(err.message || 'Failed to fetch trades');
+        setError(err?.message || 'Failed to fetch trades');
       }
     } finally {
       setLoading(false);
     }
   }, [effectiveUserId]);
 
-  // Initial and reactive fetch on user change
   useEffect(() => {
     fetchTrades();
   }, [fetchTrades]);
 
-  // Realtime subscription setup
   useEffect(() => {
     let isMounted = true;
 
@@ -132,17 +134,12 @@ export const TradeProvider: React.FC<{ children: React.ReactNode }> = ({ childre
             event: 'INSERT',
             schema: 'public',
             table: 'trades',
-            filter: `user_id=eq.${effectiveUserId}`
+            filter: `user_id=eq.${effectiveUserId}`,
           },
           (payload) => {
             if (!isMounted) return;
             const newTrade = payload.new as Trade;
-            setTrades((prev) => {
-              if (prev.some((t) => t.id === newTrade.id)) return prev;
-              return [newTrade, ...prev].sort(
-                (a, b) => new Date(b.trade_date).getTime() - new Date(a.trade_date).getTime()
-              );
-            });
+            setTrades((prev) => deduplicateTrades([newTrade, ...prev]));
           }
         )
         .on(
@@ -151,7 +148,7 @@ export const TradeProvider: React.FC<{ children: React.ReactNode }> = ({ childre
             event: 'UPDATE',
             schema: 'public',
             table: 'trades',
-            filter: `user_id=eq.${effectiveUserId}`
+            filter: `user_id=eq.${effectiveUserId}`,
           },
           (payload) => {
             if (!isMounted) return;
@@ -167,7 +164,7 @@ export const TradeProvider: React.FC<{ children: React.ReactNode }> = ({ childre
             event: 'DELETE',
             schema: 'public',
             table: 'trades',
-            filter: `user_id=eq.${effectiveUserId}`
+            filter: `user_id=eq.${effectiveUserId}`,
           },
           (payload) => {
             if (!isMounted) return;
@@ -201,40 +198,41 @@ export const TradeProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const createTrade = useCallback(
     async (tradeData: Omit<Trade, 'id' | 'created_at' | 'user_id'>) => {
       const created = await apiCreateTrade(tradeData);
-      setTrades((prev) => {
-        if (prev.some((t) => t.id === created.id)) return prev;
-        return [created, ...prev].sort(
-          (a, b) => new Date(b.trade_date).getTime() - new Date(a.trade_date).getTime()
-        );
-      });
+      setTrades((prev) => deduplicateTrades([created, ...prev]));
       return created;
     },
     []
   );
 
-  const deleteTrade = useCallback(async (id: string) => {
-    setTrades((prev) => prev.filter((t) => t.id !== id));
-    await apiDeleteTrade(id);
-  }, []);
+  const deleteTrade = useCallback(
+    async (id: string) => {
+      setTrades((prev) => prev.filter((t) => t.id !== id));
+      await apiDeleteTrade(id, effectiveUserId);
+    },
+    [effectiveUserId]
+  );
 
   const deleteAllTrades = useCallback(async () => {
     setTrades([]);
-    await apiDeleteAllTrades();
-  }, []);
+    await apiDeleteAllTrades(effectiveUserId);
+  }, [effectiveUserId]);
 
-  const updateTrade = useCallback(async (id: string, updates: Partial<Trade>) => {
-    setTrades((prev) =>
-      prev.map((t) => (t.id === id ? { ...t, ...updates } : t))
-    );
-    await apiUpdateTrade(id, updates);
-  }, []);
+  const updateTrade = useCallback(
+    async (id: string, updates: Partial<Trade>) => {
+      setTrades((prev) => prev.map((t) => (t.id === id ? { ...t, ...updates } : t)));
+      await apiUpdateTrade(id, updates, effectiveUserId);
+    },
+    [effectiveUserId]
+  );
 
-  const bulkCreateTrades = useCallback(async (tradesList: Array<Omit<Trade, 'id' | 'created_at' | 'user_id'>>) => {
-    const createdTrades = await apiBulkCreateTrades(tradesList);
-    // Refresh trades state
-    await fetchTrades();
-    return createdTrades as Trade[];
-  }, [fetchTrades]);
+  const bulkCreateTrades = useCallback(
+    async (tradesList: Array<Omit<Trade, 'id' | 'created_at' | 'user_id'>>) => {
+      const createdTrades = await apiBulkCreateTrades(tradesList);
+      await fetchTrades();
+      return createdTrades as Trade[];
+    },
+    [fetchTrades]
+  );
 
   return (
     <TradeContext.Provider

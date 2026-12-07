@@ -1,7 +1,6 @@
 /**
  * Market Intelligence & Real-Time Financial News Data Service
- * Supports Finnhub REST endpoint news fetching with robust institutional fallbacks.
- * Specifically handles Vercel deployments, rate-limits (HTTP 429), and missing API keys.
+ * Fetches live news through our backend /api/market-news proxy with curated institutional fallbacks.
  */
 
 export interface MarketNewsItem {
@@ -16,10 +15,6 @@ export interface MarketNewsItem {
   url: string;
 }
 
-/**
- * Curated high-conviction macroeconomic and equity index news items covering QQQ, SPY, and NQ catalysts.
- * Rendered whenever external APIs reach rate limits (429), lack network access, or fail during deployment.
- */
 export const FALLBACK_MARKET_NEWS: MarketNewsItem[] = [
   {
     id: 'catalyst-qqq-1',
@@ -84,62 +79,41 @@ export const FALLBACK_MARKET_NEWS: MarketNewsItem[] = [
 ];
 
 /**
- * Retrieves Finnhub API Key from import.meta.env.VITE_FINNHUB_API_KEY with reliable fallback token
- */
-export const getFinnhubToken = (): string => {
-  const envKey = import.meta.env.VITE_FINNHUB_API_KEY;
-  if (envKey && typeof envKey === 'string' && envKey.trim().length > 0) {
-    return envKey.trim();
-  }
-  // Public demonstration token for Finnhub REST queries
-  return 'd822bmpr01qrojfdnr4gd822bmpr01qrojfdnr50';
-};
-
-/**
- * Fetches live general market news from Finnhub REST endpoint:
- * https://finnhub.io/api/v1/news?category=general&token=...
- * Uses import.meta.env.VITE_FINNHUB_API_KEY.
- * Gracefully falls back to curated QQQ/SPY/NQ news on rate limit (429), errors, or timeout.
+ * Fetches live general market news through server-side proxy /api/market-news.
+ * Gracefully falls back to curated QQQ/SPY/NQ catalysts if server proxy returns empty or errors.
  */
 export async function fetchMarketNews(category = 'general'): Promise<MarketNewsItem[]> {
-  const token = getFinnhubToken();
-  const endpoint = `https://finnhub.io/api/v1/news?category=${encodeURIComponent(category)}&token=${token}`;
-
   try {
-    // 5-second timeout controller to prevent stalled UI loads on Vercel
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), 5000);
 
-    const response = await fetch(endpoint, {
+    const response = await fetch(`/api/market-news?category=${encodeURIComponent(category)}`, {
       signal: controller.signal,
-      headers: {
-        'Accept': 'application/json'
-      }
+      headers: { Accept: 'application/json' },
     });
 
     clearTimeout(timeoutId);
 
     if (!response.ok) {
-      console.warn(`Finnhub news request status ${response.status} (rate limit or auth), using curated catalyst feed.`);
       return FALLBACK_MARKET_NEWS;
     }
 
-    const data = await response.json();
+    const payload = await response.json();
+    const items = Array.isArray(payload?.items) ? payload.items : Array.isArray(payload) ? payload : [];
 
-    if (Array.isArray(data) && data.length > 0) {
-      // Filter out invalid items and format
-      const validItems: MarketNewsItem[] = data
+    if (items.length > 0) {
+      const validItems: MarketNewsItem[] = items
         .filter((item: any) => item && (item.headline || item.summary))
         .map((item: any, idx: number) => ({
           id: item.id || `finnhub-${idx}`,
           category: item.category || category,
           datetime: item.datetime || Math.floor(Date.now() / 1000),
-          headline: item.headline || 'Market Intelligence Update',
-          image: item.image,
+          headline: String(item.headline || 'Market Intelligence Update').replace(/<[^>]*>/g, ''),
+          image: typeof item.image === 'string' && /^https?:\/\//i.test(item.image) ? item.image : undefined,
           related: item.related || 'MARKETS',
           source: item.source || 'Financial Wire',
-          summary: item.summary || 'Real-time financial update.',
-          url: item.url || '#'
+          summary: String(item.summary || 'Real-time financial update.').replace(/<[^>]*>/g, ''),
+          url: typeof item.url === 'string' && /^https?:\/\//i.test(item.url) ? item.url : '#'
         }));
 
       return validItems.length > 0 ? validItems : FALLBACK_MARKET_NEWS;
@@ -147,7 +121,7 @@ export async function fetchMarketNews(category = 'general'): Promise<MarketNewsI
 
     return FALLBACK_MARKET_NEWS;
   } catch (error) {
-    console.warn('Finnhub news fetch error, smoothly activating curated QQQ/SPY/NQ catalyst fallback:', error);
+    console.warn('Market news fetch fallback active:', error);
     return FALLBACK_MARKET_NEWS;
   }
 }

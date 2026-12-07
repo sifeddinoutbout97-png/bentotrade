@@ -63,6 +63,7 @@ export const JournalHistory = () => {
   const [outcomeFilter, setOutcomeFilter] = useState('all');
   const [marketFilter, setMarketFilter] = useState('all');
   const [selectedDateFilter, setSelectedDateFilter] = useState<string | null>(null);
+  const [confirmPurge, setConfirmPurge] = useState(false);
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -103,19 +104,25 @@ export const JournalHistory = () => {
   };
 
   const handleDeleteAll = async () => {
-    if (window.confirm('WARNING: Are you sure you want to delete ALL trades? This action is irreversible.')) {
-      const previousTrades = [...trades];
-      setTrades([]);
-      toast.info('All trade entries cleared optimistically');
+    if (!confirmPurge) {
+      setConfirmPurge(true);
+      setTimeout(() => setConfirmPurge(false), 4000);
+      toast.warning('Click again within 4 seconds to confirm purging all trades.');
+      return;
+    }
 
-      try {
-        await deleteAllTrades();
-        toast.success('Database purge complete');
-      } catch (error) {
-        console.error('Error deleting all trades:', error);
-        setTrades(previousTrades);
-        toast.error('Failed to purge database.');
-      }
+    setConfirmPurge(false);
+    const previousTrades = [...trades];
+    setTrades([]);
+    toast.info('All trade entries cleared optimistically');
+
+    try {
+      await deleteAllTrades();
+      toast.success('Database purge complete');
+    } catch (error) {
+      console.error('Error deleting all trades:', error);
+      setTrades(previousTrades);
+      toast.error('Failed to purge database.');
     }
   };
 
@@ -262,7 +269,7 @@ export const JournalHistory = () => {
               className="border-rose-500/30 text-rose-400 hover:bg-rose-500/10 hover:border-rose-500 rounded-xl px-4 h-9 text-xs font-mono font-bold"
             >
               <Trash2 size={14} className="mr-1.5" />
-              Purge Database
+              {confirmPurge ? 'Confirm Purge?' : 'Purge Database'}
             </Button>
           )}
         </div>

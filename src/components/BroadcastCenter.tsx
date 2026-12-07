@@ -50,7 +50,8 @@ export const BroadcastCenter: React.FC<BroadcastCenterProps> = ({ isOpen, onOpen
   const [targetType, setTargetType] = useState<'all' | 'ticker' | 'sector'>('all');
   const [targetValue, setTargetValue] = useState('');
   const [isSending, setIsSending] = useState(false);
-  
+  const [confirmClear, setConfirmClear] = useState(false);
+
   // Ledger State
   const [recentBroadcasts, setRecentBroadcasts] = useState<Broadcast[]>([]);
 
@@ -95,20 +96,26 @@ export const BroadcastCenter: React.FC<BroadcastCenterProps> = ({ isOpen, onOpen
   };
 
   const handleClearHistory = async () => {
-    if (window.confirm("ARE YOU SURE YOU WANT TO CLEAR ALL BROADCAST HISTORY?")) {
-      try {
-        const { error } = await supabase
-          .from('broadcasts')
-          .delete()
-          .neq('id', '00000000-0000-0000-0000-000000000000');
+    if (!confirmClear) {
+      setConfirmClear(true);
+      setTimeout(() => setConfirmClear(false), 4000);
+      toast.warning('Click again within 4 seconds to clear all broadcast history.');
+      return;
+    }
 
-        if (!error) {
-          setRecentBroadcasts([]);
-          toast.success("Broadcast history cleared");
-        }
-      } catch (err) {
-        toast.error("Failed to clear broadcast history");
+    setConfirmClear(false);
+    try {
+      const { error } = await supabase
+        .from('broadcasts')
+        .delete()
+        .neq('id', '00000000-0000-0000-0000-000000000000');
+
+      if (!error) {
+        setRecentBroadcasts([]);
+        toast.success("Broadcast history cleared");
       }
+    } catch {
+      toast.error("Failed to clear broadcast history");
     }
   };
 
@@ -252,7 +259,7 @@ export const BroadcastCenter: React.FC<BroadcastCenterProps> = ({ isOpen, onOpen
                   onClick={handleClearHistory}
                   className="px-2.5 py-1 rounded bg-rose-500/10 hover:bg-rose-500/20 text-rose-400 border border-rose-500/30 text-[10px] font-bold uppercase transition-colors"
                 >
-                  Clear History
+                  {confirmClear ? 'Confirm Clear?' : 'Clear History'}
                 </button>
               )}
             </header>

@@ -7,15 +7,18 @@ import React, { createContext, useContext, useEffect, useState } from 'react';
 import { User, Session } from '@supabase/supabase-js';
 import { supabase } from './supabase';
 import { toast } from 'sonner';
+import { isValidUuid, sanitizeText } from './validators';
 
 export interface Profile {
   id: string;
   role: string | null;
+  is_admin?: boolean | null;
   full_name: string | null;
   display_name: string | null;
   email?: string | null;
   avatar_url?: string | null;
   status?: string | null;
+  plan?: string | null;
   created_at?: string;
   updated_at?: string;
 }
@@ -46,20 +49,27 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [loading, setLoading] = useState<boolean>(true);
   const [impersonatingUserId, setImpersonatingUserId] = useState<string | null>(null);
 
-  const effectiveEmail = user?.email;
-  const isStaff = profile?.role === 'admin' || profile?.role === 'moderator' || effectiveEmail === 'sifeddinoutbout97@gmail.com';
-  const isAdmin = profile?.role === 'admin' || effectiveEmail === 'sifeddinoutbout97@gmail.com';
+  // Strict server-backed role resolution (never hardcoded emails on client)
+  const isAdmin = Boolean(profile?.is_admin === true || profile?.role === 'admin');
+  const isStaff = Boolean(isAdmin || profile?.role === 'moderator');
 
   const initiateGhostMode = (targetId: string) => {
+    if (!isAdmin) {
+      toast.error('Unauthorized: Admin role required for Ghost Protocol.');
+      return;
+    }
+    if (!isValidUuid(targetId)) {
+      toast.error('Invalid target user identifier.');
+      return;
+    }
     try {
       localStorage.setItem('bt_ghost_mode_id', targetId);
     } catch (e) {
       console.warn('Storage write failed:', e);
     }
     setImpersonatingUserId(targetId);
-    toast.info("GHOST_PROTOCOL_ACTIVE", { 
-      icon: "👻",
-      description: "Secure Impersonation Mode is now live."
+    toast.info('GHOST_PROTOCOL_ACTIVE', {
+      description: 'Admin impersonation view active.',
     });
   };
 
@@ -70,10 +80,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       console.warn('Storage remove failed:', e);
     }
     setImpersonatingUserId(null);
-    toast.success("Standard session restored.");
+    toast.success('Standard session restored.');
   };
 
-  // Google Sign-In strictly using Supabase OAuth
   const signInWithGoogle = async () => {
     try {
       const { data, error } = await supabase.auth.signInWithOAuth({
@@ -90,7 +99,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       return data;
     } catch (error: any) {
       console.error('Supabase Google Sign-in error:', error);
-      toast.error(error.message || 'Google sign-in failed.');
+      toast.error(error?.message || 'Google sign-in failed.');
       throw error;
     }
   };
@@ -99,33 +108,37 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     if (!currentUser) {
       setUser(null);
       setProfile(null);
+      setImpersonatingUserId(null);
+      try {
+        localStorage.removeItem('bt_ghost_mode_id');
+      } catch {
+        // ignore
+      }
       return;
     }
 
+    const defaultName =
+      sanitizeText(currentUser.user_metadata?.full_name || currentUser.user_metadata?.name, 80) ||
+      sanitizeText(currentUser.email?.split('@')[0], 80) ||
+      'Trader';
+
     const fallbackProfile: Profile = {
       id: currentUser.id,
-      role: currentUser.email === 'sifeddinoutbout97@gmail.com' ? 'admin' : 'trader',
-      full_name: 
-        currentUser.user_metadata?.full_name || 
-        currentUser.user_metadata?.name || 
-        currentUser.email?.split('@')[0] || 
-        'Trader',
-      display_name: 
-        currentUser.user_metadata?.full_name || 
-        currentUser.user_metadata?.name || 
-        currentUser.email?.split('@')[0] || 
-        'Trader',
-      status: 'active'
+      role: 'user',
+      is_admin: false,
+      full_name: defaultName,
+      display_name: defaultName,
+      status: 'active',
     };
 
     const appUser: AppUser = {
       ...currentUser,
-      displayName: fallbackProfile.display_name || fallbackProfile.full_name || 'Trader'
+      displayName: defaultName,
     };
     setUser(appUser);
 
+    let resolvedProfile = fallbackProfile;
     try {
-      // Bounded profile fetch with timeout so slow/unreachable DB never stalls the app
       const profilePromise = supabase
         .from('profiles')
         .select('*')
@@ -133,39 +146,46 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         .single();
 
       const timeoutPromise = new Promise<{ data: any; error: any }>((resolve) =>
-        setTimeout(() => resolve({ data: null, error: new Error('Profile query timeout') }), 1500)
+        setTimeout(() => resolve({ data: null, error: new Error('Profile query timeout') }), 2000)
       );
 
       const { data, error } = await Promise.race([profilePromise, timeoutPromise]);
 
       if (!error && data) {
-        setProfile(data);
-      } else {
-        setProfile(fallbackProfile);
+        resolvedProfile = data as Profile;
       }
     } catch (e) {
       console.warn('Error reading Supabase profile:', e);
-      setProfile(fallbackProfile);
+    }
+
+    setProfile(resolvedProfile);
+
+    // Only restore ghost mode if database confirms user is an admin
+    const confirmedAdmin = Boolean(resolvedProfile.is_admin === true || resolvedProfile.role === 'admin');
+    try {
+      const storedImpersonation = localStorage.getItem('bt_ghost_mode_id');
+      if (confirmedAdmin && storedImpersonation && isValidUuid(storedImpersonation)) {
+        setImpersonatingUserId(storedImpersonation);
+      } else {
+        localStorage.removeItem('bt_ghost_mode_id');
+        setImpersonatingUserId(null);
+      }
+    } catch {
+      setImpersonatingUserId(null);
     }
   };
 
   useEffect(() => {
     let isMounted = true;
 
-    // Restore impersonation from localStorage if exists
     try {
-      const storedImpersonation = localStorage.getItem('bt_ghost_mode_id');
-      if (storedImpersonation && isMounted) {
-        setImpersonatingUserId(storedImpersonation);
-      }
       localStorage.removeItem('bt_guest_session');
-    } catch (e) {
-      console.warn('localStorage error:', e);
+    } catch {
+      // ignore
     }
 
     const checkSession = async () => {
       try {
-        // Enforce maximum 2.5s timeout on initial getSession to prevent any infinite stall
         const sessionPromise = supabase.auth.getSession();
         const timeoutPromise = new Promise<{ data: { session: Session | null }; error: any }>((resolve) =>
           setTimeout(() => {
@@ -180,22 +200,18 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
         let initialSession = data?.session || null;
 
-        // Proactively refresh expired or near-expiry token on initialization
         if (initialSession) {
           const nowInSec = Math.floor(Date.now() / 1000);
           if (initialSession.expires_at && initialSession.expires_at - nowInSec <= 15) {
-            console.log('Session token expired or close to expiry on initialization; refreshing...');
             try {
               const { data: refreshData, error: refreshErr } = await supabase.auth.refreshSession();
               if (!refreshErr && refreshData?.session) {
                 initialSession = refreshData.session;
               } else if (refreshErr) {
-                console.warn('Initial session refresh note:', refreshErr.message);
                 initialSession = null;
                 import('./supabase').then((m) => m.clearStaleAuthStorage().catch(() => {}));
               }
-            } catch (refErr) {
-              console.warn('Initial session refresh caught error:', refErr);
+            } catch {
               initialSession = null;
               import('./supabase').then((m) => m.clearStaleAuthStorage().catch(() => {}));
             }
@@ -209,6 +225,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           } else {
             setUser(null);
             setProfile(null);
+            setImpersonatingUserId(null);
           }
         }
       } catch (err) {
@@ -216,6 +233,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         if (isMounted) {
           setUser(null);
           setProfile(null);
+          setImpersonatingUserId(null);
         }
       } finally {
         if (isMounted) {
@@ -226,7 +244,6 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
     checkSession();
 
-    // 2. Real-time Supabase Auth state listener
     const { data: { subscription } } = supabase.auth.onAuthStateChange(async (_event, newSession) => {
       if (!isMounted) return;
       setSession(newSession);
@@ -236,6 +253,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         } else {
           setUser(null);
           setProfile(null);
+          setImpersonatingUserId(null);
         }
       } catch (e) {
         console.warn('Error syncing profile on auth state change:', e);
@@ -255,8 +273,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const signOut = async () => {
     try {
       localStorage.removeItem('bt_ghost_mode_id');
-    } catch (e) {
-      console.warn('localStorage error:', e);
+    } catch {
+      // ignore
     }
     try {
       await supabase.auth.signOut();
@@ -266,25 +284,28 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     setUser(null);
     setSession(null);
     setProfile(null);
+    setImpersonatingUserId(null);
     setLoading(false);
-    toast.success("Signed out successfully.");
+    toast.success('Signed out successfully.');
   };
 
   return (
-    <AuthContext.Provider value={{ 
-      user, 
-      session, 
-      profile, 
-      loading, 
-      isLoading: loading,
-      isAdmin, 
-      isStaff,
-      impersonatingUserId, 
-      initiateGhostMode, 
-      exitGhostMode, 
-      signInWithGoogle, 
-      signOut 
-    }}>
+    <AuthContext.Provider
+      value={{
+        user,
+        session,
+        profile,
+        loading,
+        isLoading: loading,
+        isAdmin,
+        isStaff,
+        impersonatingUserId,
+        initiateGhostMode,
+        exitGhostMode,
+        signInWithGoogle,
+        signOut,
+      }}
+    >
       {children}
     </AuthContext.Provider>
   );

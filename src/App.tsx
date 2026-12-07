@@ -32,6 +32,7 @@ import { SuspensionGuard } from '@/components/SuspensionGuard';
 
 import { BentoCommandPalette } from '@/components/BentoCommandPalette';
 import { GlobalSupportWidget } from '@/components/GlobalSupportWidget';
+import { ErrorBoundary } from '@/components/ErrorBoundary';
 
 const SystemWrapper = ({ children }: { children: React.ReactNode }) => {
   const { exitGhostMode, impersonatingUserId } = useAuth();
@@ -164,41 +165,43 @@ export default function App() {
                     element={
                       <ProtectedRoute>
                         <AppLayout>
-                          <Routes>
-                            <Route path="/" element={<Dashboard />} />
-                            <Route path="/dashboard" element={<Navigate to="/" replace />} />
-                            <Route path="/journal" element={<Journal />} />
-                            <Route path="/trades/new" element={<Journal />} />
-                            <Route path="/journal-history" element={<JournalHistory />} />
-                            <Route path="/import" element={<ImportPage />} />
-                            <Route path="/broker-sync" element={<Navigate to="/import" replace />} />
-                            <Route path="/ai-insights" element={<AiInsights />} />
-                            <Route path="/analytics" element={<Analytics />} />
-                            <Route path="/market-pulse" element={<MarketPulse />} />
-                            <Route path="/marketpulse" element={<Navigate to="/market-pulse" replace />} />
-                            <Route path="/pulse" element={<Navigate to="/market-pulse" replace />} />
-                            <Route path="/ai-chat" element={<Navigate to="/ai-insights" replace />} />
-                            <Route path="/chat" element={<Navigate to="/ai-insights" replace />} />
-                            <Route path="/insights" element={<Navigate to="/ai-insights" replace />} />
-                            <Route path="/settings" element={<Settings />} />
-                            <Route path="/account" element={<Settings />} />
-                            <Route path="/admin" element={
-                              <AdminRoute>
-                                <AdminDashboard />
-                              </AdminRoute>
-                            } />
-                            <Route path="/admin/overview" element={
-                              <AdminRoute>
-                                <AdminDashboard />
-                              </AdminRoute>
-                            } />
-                            <Route path="/admin/support" element={
-                              <StaffRoute>
-                                <AdminSupport />
-                              </StaffRoute>
-                            } />
-                            <Route path="*" element={<NotFound />} />
-                          </Routes>
+                          <ErrorBoundary title="Terminal Workspace Recovery">
+                            <Routes>
+                              <Route path="/" element={<Dashboard />} />
+                              <Route path="/dashboard" element={<Navigate to="/" replace />} />
+                              <Route path="/journal" element={<Journal />} />
+                              <Route path="/trades/new" element={<Journal />} />
+                              <Route path="/journal-history" element={<JournalHistory />} />
+                              <Route path="/import" element={<ImportPage />} />
+                              <Route path="/broker-sync" element={<Navigate to="/import" replace />} />
+                              <Route path="/ai-insights" element={<AiInsights />} />
+                              <Route path="/analytics" element={<Analytics />} />
+                              <Route path="/market-pulse" element={<MarketPulse />} />
+                              <Route path="/marketpulse" element={<Navigate to="/market-pulse" replace />} />
+                              <Route path="/pulse" element={<Navigate to="/market-pulse" replace />} />
+                              <Route path="/ai-chat" element={<Navigate to="/ai-insights" replace />} />
+                              <Route path="/chat" element={<Navigate to="/ai-insights" replace />} />
+                              <Route path="/insights" element={<Navigate to="/ai-insights" replace />} />
+                              <Route path="/settings" element={<Settings />} />
+                              <Route path="/account" element={<Settings />} />
+                              <Route path="/admin" element={
+                                <AdminRoute>
+                                  <AdminDashboard />
+                                </AdminRoute>
+                              } />
+                              <Route path="/admin/overview" element={
+                                <AdminRoute>
+                                  <AdminDashboard />
+                                </AdminRoute>
+                              } />
+                              <Route path="/admin/support" element={
+                                <StaffRoute>
+                                  <AdminSupport />
+                                </StaffRoute>
+                              } />
+                              <Route path="*" element={<NotFound />} />
+                            </Routes>
+                          </ErrorBoundary>
                         </AppLayout>
                       </ProtectedRoute>
                     } 
